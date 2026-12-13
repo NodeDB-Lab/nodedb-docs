@@ -114,17 +114,17 @@ CREATE RLS POLICY org_isolation ON projects FOR ALL
   USING (org_id = $auth.org_id);
 
 CREATE RLS POLICY doc_owner_write ON documents FOR WRITE
-  USING (org_id = $auth.org_id AND (owner_id = $auth.id OR 'org_admin' IN $auth.roles));
+  USING (org_id = $auth.org_id AND (owner_id = $auth.id OR $auth.roles CONTAINS 'org_admin'));
 
 CREATE RLS POLICY scoped_export ON audit_exports FOR READ
-  USING (org_id = $auth.org_id AND 'exports:read' IN $auth.permissions);
+  USING (org_id = $auth.org_id AND $auth.permissions CONTAINS 'exports:read');
 ```
 
 See [Row-Level Security](/docs/administration/rls) for permissive vs. restrictive policy rules.
 
 ### CORS and Email Delivery in `nodedb-auth.toml`
 
-Browser CORS is disabled by default (`allowed_origins = []`). Public discovery (`/.well-known/*`) and `/v1/revocations` remain GET-readable cross-origin, while `/scim/*`, `/health/*`, and `/v1/operator/*` never emit CORS headers. Enable only trusted web app origins:
+Browser CORS is disabled by default (`allowed_origins = []`). Public discovery (`/.well-known/*`) and `/v1/revocations` remain GET-readable cross-origin, while `/scim/*`, `/livez`, `/readyz`, and `/v1/operator/*` never emit CORS headers. Enable only trusted web app origins:
 
 ```toml
 [cors]
@@ -153,7 +153,7 @@ Alternatively, configure `backend = "webhook"` with `url` (HTTPS) and `signing_s
 
 ## Edge Sync (`nodedb-lite` ↔ `nodedb:9090`)
 
-`nodedb-lite` connects to Origin's WebSocket sync listener on port `9090` over `wss://` using a JWT issued by `nodedb-auth`.
+`nodedb-lite` connects to Origin's WebSocket sync listener (port `9090`, behind a TLS proxy terminating `wss://` on `443` and forwarding to `127.0.0.1:9090`) using a JWT issued by `nodedb-auth`.
 
 ### Rust `SyncConfig` and Single-Flight Refresh
 
@@ -170,7 +170,7 @@ let provider: TokenProvider = Arc::new(move || {
     Box::pin(async move { auth.refresh_access_token().await.ok() })
 });
 
-let mut config = SyncConfig::new("wss://db.example.com:9090/sync", initial_jwt);
+let mut config = SyncConfig::new("wss://db.example.com/sync", initial_jwt);
 config.token_provider = Some(provider);
 config.token_lifetime_secs = 900; // matches [token].access_ttl_secs
 config.tenant_id = 1;
@@ -200,7 +200,7 @@ int32_t nodedb_stop_sync(struct NodeDbNodeDbHandle *handle);
 On Android, the JNI bridge (`Java_com_nodedb_lite_NodeDbLite_native*`) backs the `NodeDbLite` Kotlin API:
 
 ```kotlin
-db.startSync("wss://db.example.com:9090/sync", accessToken)
+db.startSync("wss://db.example.com/sync", accessToken)
 
 // After refreshing via POST /v1/refresh:
 db.updateSyncToken(freshAccessToken)
