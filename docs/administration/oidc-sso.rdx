@@ -274,4 +274,4 @@ Regular users cannot modify providers.
 **OIDC provider not found**
 - Provider was dropped or the `provider` field in the login request is misspelled. List providers: `SHOW OIDC PROVIDERS`
 
-See [authentication](./authentication.rdx) for general auth troubleshooting.
+See [authentication](./authentication.rdx) for general auth troubleshooting and [NodeDB Auth Integration](/docs/administration/nodedb-auth-integration) for end-to-end setup with `nodedb-auth`.

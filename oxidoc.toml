@@ -177,6 +177,7 @@ navigation = [
     { group = "Security", pages = [
       "administration/authentication",
       "administration/oidc-sso",
+      "administration/nodedb-auth-integration",
       "administration/rbac",
       "administration/rls",
       "administration/tls",
