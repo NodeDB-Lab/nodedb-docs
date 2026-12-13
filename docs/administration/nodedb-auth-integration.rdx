@@ -1,0 +1,225 @@
+---
+title: NodeDB Auth Integration
+description: Integrating nodedb-auth with Origin and NodeDB-Lite for identity issuance, live revocation, RLS, and CRDT sync.
+---
+
+# NodeDB Auth Integration
+
+Integrate `nodedb-auth` with Origin (`nodedb`) and Edge (`nodedb-lite`) for JWT issuance, live token revocation, row-level security, and CRDT sync.
+
+## Architecture & Responsibility Split
+
+`nodedb-auth` issues identity. `nodedb` enforces access.
+
+| Layer | Owns | Does Not Own |
+| --- | --- | --- |
+| `nodedb-auth` | Accounts, sessions, MFA, passkeys, OIDC federation, OAuth 2.1, SCIM 2.0, organizations, roles, teams, API keys, ES256/RS256 JWT issuance | Row visibility, SQL RBAC, collection permissions, data-plane quotas, query audit |
+| `nodedb` (Origin) | JWT signature + revocation verification, RBAC role resolution, RLS policy evaluation, tenant isolation, query/sync audit | Password storage, login/refresh flows, session issuance, MFA, email/SMS delivery |
+
+### Claims vs. Server-Side Tenant Binding
+
+`nodedb-auth` mints ES256 (default) or RS256 access tokens carrying:
+
+- `sub` — user ID (or `api_key:<id>` for tokens minted via `POST /v1/token/exchange`)
+- `org_id` — active organization ID for the session
+- `roles` — resolved organization role names
+- `permissions` — resolved permission strings
+- `jti` — unique token identifier for single-token revocation
+- `sid` — session identifier (`Option`, set on session-bound user tokens)
+- `groups`, `org_ids`, `email`, `status`, `metadata` — optional enrichment claims
+
+Inside `nodedb`, RLS predicates read these verified claims via `$auth.org_id`, `$auth.id` (`sub`), `$auth.roles`, and `$auth.permissions`.
+
+`tenant_id` never comes from the JWT. `nodedb-auth` omits `tenant_id` and `is_superuser` from issued tokens (`tenant_hint` on an account record is never emitted as a security assertion). `nodedb` binds `tenant_id` strictly from its own server-side `[[auth.jwt.providers]]` configuration.
+
+## Storage Bootstrap (`nodedb-auth` → `nodedb:6433`)
+
+`nodedb-auth` stores its identity collections in `nodedb` over the native protocol on port `6433`.
+
+Create a dedicated database, service account, and API key on Origin:
+
+```sql
+CREATE DATABASE nodedb_auth;
+CREATE SERVICE ACCOUNT auth_service FOR DATABASE nodedb_auth;
+CREATE API KEY FOR auth_service WITH DATABASES (nodedb_auth);
+```
+
+Copy the returned `ndb_...` API key (shown once) into `nodedb-auth.toml`:
+
+```toml
+[storage]
+backend = "nodedb"
+endpoint = "127.0.0.1:6433"
+database = "nodedb_auth"
+api_key = "ndb_..."
+max_connections = 20
+```
+
+Prefer `api_key` over `username`/`password`: it is independently rotatable and takes precedence if both are set. `nodedb-auth` refuses to boot with neither configured.
+
+## Origin Verification (`nodedb` ← `nodedb-auth`)
+
+Configure `nodedb` in `nodedb.toml` to verify JWTs against `nodedb-auth`'s JWKS and live revocation feed:
+
+```toml
+[auth.jwt]
+allowed_algorithms = ["ES256", "RS256"]
+
+[[auth.jwt.providers]]
+name = "nodedb-auth"
+jwks_url = "https://auth.example.com/.well-known/jwks.json"
+issuer = "https://auth.example.com"          # exact match, no trailing slash
+audience = "nodedb"
+tenant_id = 1                                # authoritative server-side tenant binding
+revocation_url = "https://auth.example.com/v1/revocations"
+revocation_poll_secs = 30                    # default 30, must be > 0
+revocation_fail_closed = true                # reject tokens if revocation feed is unprimed or stale
+```
+
+Use hostnames (not bare IPs) in `jwks_url` and `revocation_url`. If `nodedb-auth` runs behind private networking or plain HTTP on an internal link, allow-list the host and CIDR in `nodedb.toml`:
+
+```toml
+[egress]
+allow_http = true
+allow_hosts = ["auth.internal"]
+allow_cidrs = ["10.42.0.0/16"]
+```
+
+### Live Revocation Across Entry Points
+
+When `revocation_url` is set, `nodedb` polls `GET /v1/revocations` using cursor pagination and maintains an in-memory denylist across four scopes:
+
+| Scope | Matches | Trigger |
+| --- | --- | --- |
+| `jti` (`Token`) | Single token by `jti` | Single-token revocation |
+| `sid` (`Session`) | Every token with `sid` | `POST /v1/logout`, `DELETE /v1/me/sessions/{id}` |
+| `User` | User tokens with `iat < issued_before` | `POST /v1/me/logout-all`, password change, `DELETE /v1/org/members/{id}/sessions` |
+| `ApiKey` | Exchanged API-key tokens (`sub = "api_key:<id>"`) with `iat < issued_before` | `DELETE /v1/org/api-keys/{id}`, key rotation |
+
+Every JWT entry point enforces both expiry and revocation checks:
+
+- **HTTP** (`/v1/query`, `/v1/query/stream`, REST routes)
+- **WebSocket RPC** (`/v1/ws`)
+- **Native protocol** (`AuthMethod::OidcBearer` on port `6433`, checked at handshake and per request)
+- **Sync WebSocket** (`nodedb:9090`, checked on handshake, `TokenRefresh`, and active session loops)
+
+With `revocation_fail_closed = true`, Origin rejects tokens whenever the initial revocation sync has not completed or the poller goes stale.
+
+### Row-Level Security with `$auth.org_id`
+
+Enforce organization isolation on shared tenant tables using `$auth.*` session variables:
+
+```sql
+CREATE RLS POLICY org_isolation ON projects FOR ALL
+  USING (org_id = $auth.org_id);
+
+CREATE RLS POLICY doc_owner_write ON documents FOR WRITE
+  USING (org_id = $auth.org_id AND (owner_id = $auth.id OR 'org_admin' IN $auth.roles));
+
+CREATE RLS POLICY scoped_export ON audit_exports FOR READ
+  USING (org_id = $auth.org_id AND 'exports:read' IN $auth.permissions);
+```
+
+See [Row-Level Security](/docs/administration/rls) for permissive vs. restrictive policy rules.
+
+### CORS and Email Delivery in `nodedb-auth.toml`
+
+Browser CORS is disabled by default (`allowed_origins = []`). Public discovery (`/.well-known/*`) and `/v1/revocations` remain GET-readable cross-origin, while `/scim/*`, `/health/*`, and `/v1/operator/*` never emit CORS headers. Enable only trusted web app origins:
+
+```toml
+[cors]
+allowed_origins = ["https://app.example.com"]
+allow_credentials = false
+allowed_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+allowed_headers = ["authorization", "content-type", "accept"]
+max_age_secs = 3600
+```
+
+Configure a real outbound mail backend (`"smtp"` or `"webhook"`) in production; `"log"` records delivery attempts without sending mail:
+
+```toml
+[email_delivery]
+backend = "smtp"
+host = "smtp.example.com"
+port = 587
+tls = "starttls"
+from = "NodeDB Auth <no-reply@example.com>"
+username = "mailer"
+password = { source = "env", var = "NODEDB_AUTH_SMTP_PASSWORD" }
+action_base_url = "https://auth.example.com"
+```
+
+Alternatively, configure `backend = "webhook"` with `url` (HTTPS) and `signing_secret = { source = "env", var = "NODEDB_AUTH_EMAIL_WEBHOOK_SECRET" }`.
+
+## Edge Sync (`nodedb-lite` ↔ `nodedb:9090`)
+
+`nodedb-lite` connects to Origin's WebSocket sync listener on port `9090` over `wss://` using a JWT issued by `nodedb-auth`.
+
+### Rust `SyncConfig` and Single-Flight Refresh
+
+Configure `SyncConfig` with `token_provider` and `token_lifetime_secs` so `SyncClient` refreshes rotated tokens via `nodedb-auth`'s `POST /v1/refresh`:
+
+```rust
+use std::sync::Arc;
+use nodedb_lite::sync::{SyncConfig, TokenProvider};
+
+// Serialize refresh calls in your app's auth manager so single-use
+// refresh tokens from POST /v1/refresh are never replayed concurrently.
+let provider: TokenProvider = Arc::new(move || {
+    let auth = Arc::clone(&auth_manager);
+    Box::pin(async move { auth.refresh_access_token().await.ok() })
+});
+
+let mut config = SyncConfig::new("wss://db.example.com:9090/sync", initial_jwt);
+config.token_provider = Some(provider);
+config.token_lifetime_secs = 900; // matches [token].access_ttl_secs
+config.tenant_id = 1;
+config.allow_unauthenticated_trust_mode = false;
+```
+
+`SyncClient` enforces single-flight refresh internally via `token_refresh_pending`:
+
+- **Proactive refresh** runs at 80% of `token_lifetime_secs`.
+- **Reactive refresh** triggers on handshake auth rejection or `TokenRefreshRequired` with exponential backoff (`5,000` ms to `300,000` ms) and a 30-second timeout per `token_provider` call.
+- Because `nodedb-auth` rotates refresh tokens on every `POST /v1/refresh` call and revokes the entire token family on reuse, ensure your application's refresh helper also holds a mutex around `POST /v1/refresh` if other foreground requests share the same refresh token.
+
+When managing tokens externally, call `client.update_token(new_jwt).await`. When connected, `SyncClient` sends a `TokenRefresh` frame and commits the token on `TokenRefreshAck`; when disconnected, it adopts the staged token before the next handshake.
+
+### C FFI, Android JNI, and Kotlin `NodeDbLite`
+
+`nodedb-lite-ffi` exposes the lifecycle and manual token-staging surface for C and mobile applications:
+
+```c
+int32_t nodedb_start_sync(struct NodeDbNodeDbHandle *handle, const char *url, const char *jwt_token);
+int32_t nodedb_update_sync_token(struct NodeDbNodeDbHandle *handle, const char *jwt_token);
+int32_t nodedb_sync_state(struct NodeDbNodeDbHandle *handle, int32_t *out_state);
+int32_t nodedb_sync_faults(struct NodeDbNodeDbHandle *handle, char **out_json);
+int32_t nodedb_stop_sync(struct NodeDbNodeDbHandle *handle);
+```
+
+On Android, the JNI bridge (`Java_com_nodedb_lite_NodeDbLite_native*`) backs the `NodeDbLite` Kotlin API:
+
+```kotlin
+db.startSync("wss://db.example.com:9090/sync", accessToken)
+
+// After refreshing via POST /v1/refresh:
+db.updateSyncToken(freshAccessToken)
+
+val state = db.syncState()   // SyncState: DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING
+val faults = db.syncFaults() // JSON array, e.g. TokenRefreshUnavailable
+db.stopSync()
+```
+
+### `wasm32` Local-First Boundary
+
+`nodedb-lite-wasm` provides local-first embedded storage (in-memory or OPFS-backed in browsers) across all eight storage engines. WebSocket CRDT sync (`nodedb:9090`) is not shipped on `wasm32`. Browser applications that need Origin access call Origin's HTTP (`/v1/query`, `/v1/query/stream`) or WebSocket RPC (`/v1/ws`) endpoints directly with `nodedb-auth` bearer tokens.
+
+## Production Checklist
+
+- [ ] **TLS proxy and `trusted_proxy_hops`**: Terminate TLS in front of `nodedb-auth` and set `[rate_limit].trusted_proxy_hops` to your exact proxy chain before enabling `organization.client_addresses_confirmed_for_ip_allowlists = true`
+- [ ] **Persistent `NODEDB_AUTH_SIGNING_KEK`**: Store the 32-byte base64 AES-256-GCM key-encryption key in a durable secret manager; losing it makes persisted signing keys unreadable
+- [ ] **Key overlap window**: Keep `token.key_overlap_secs > token.access_ttl_secs` (and `token.key_rotation_interval_secs >= 2 * token.key_overlap_secs`) so tokens minted before rotation verify for their full lifetime
+- [ ] **Fail-closed revocation**: Set `revocation_url` and `revocation_fail_closed = true` on `[[auth.jwt.providers]]` in `nodedb.toml`
+- [ ] **Explicit retention policies**: Declare `[account.retention]` (`policy = "automatic"` or `"operator"`) and `[audit.retention]` (`policy = "forever"` or `"horizon"` with `retain_for_days >= 1`); both fail startup if omitted
+- [ ] **Production email delivery**: Set `[email_delivery]` to `"smtp"` or `"webhook"` (never `"log"`)
+- [ ] **Scoped CORS and storage credentials**: Keep `[cors].allowed_origins` restricted to your application origins and use a dedicated service-account API key in `[storage]`

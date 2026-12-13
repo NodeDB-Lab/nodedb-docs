@@ -61,7 +61,7 @@ Service accounts are scoped to a single tenant (inherited from the caller) and s
 
 ## OIDC / SSO
 
-NodeDB supports OpenID Connect (OIDC) for enterprise Single Sign-On integration. See (oidc-sso) for complete configuration, claim mapping, token refresh, and session lifetime management.
+NodeDB supports OpenID Connect (OIDC) for enterprise Single Sign-On integration. See (oidc-sso) for complete configuration, claim mapping, token refresh, and session lifetime management, and [NodeDB Auth Integration](/docs/administration/nodedb-auth-integration) for deploying `nodedb-auth` as the identity provider.
 
 OIDC bearer tokens are supported on the **native protocol and HTTP** entry points only. pgwire connections use SCRAM-SHA-256 exclusively.
 

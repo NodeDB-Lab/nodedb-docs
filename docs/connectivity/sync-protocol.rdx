@@ -81,3 +81,7 @@ If a local write violates a constraint on Origin, a typed `CompensationHint` is 
 - `Custom` — application-specific handling, including `peer_id_collision` (see [Replica Identity](#replica-identity))
 
 The application handles the conflict — no silent data loss.
+
+## Authentication and Token Refresh
+
+Sync connections on port `9090` require TLS (`wss://`) and bearer JWT authentication in production. Origin validates tokens against configured JWKS and revocation feeds on handshake, `TokenRefresh`, and active session loops. See [NodeDB Auth Integration](/docs/administration/nodedb-auth-integration) for `SyncConfig`, single-flight `POST /v1/refresh`, FFI/JNI token staging, and the `wasm32` boundary.
